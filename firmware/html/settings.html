@@ -101,6 +101,17 @@
     </div>
     <hr>
     <div>
+      <label for="repositories">Plugin Repositories</label>
+      <small>More places to install plugins from, listed with Pimoroni's. One web address per line: the folder that holds a repository's index.json, or its github.com page.</small>
+      <textarea id="repositories" rows="2" spellcheck="false" autocapitalize="off" autocomplete="off"
+                placeholder="https://raw.githubusercontent.com/you/your-plugins/refs/heads/main">{{repositories}}</textarea>
+      <div>
+        <button type="button" id="save_repositories">Save</button>
+        <output for="repositories" id="repositories_status"></output>
+      </div>
+    </div>
+    <hr>
+    <div>
       <label>Firmware</label>
       <small>{{version}}</small>
       <small><a href="https://github.com/pimoroni/artmatrix/releases" target="_blank" rel="noopener">Latest releases on GitHub</a></small>
@@ -209,6 +220,27 @@
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: `value=${ambient_leds.checked}`
       });
+    });
+
+    const repositories = document.getElementById("repositories");
+    const repositories_status = document.getElementById("repositories_status");
+
+    document.getElementById("save_repositories").addEventListener("click", () => {
+      repositories_status.textContent = "Saving…";
+
+      // the device answers with the list as it kept it, tidied
+      fetch("/repositories", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ value: repositories.value })
+      })
+        .then((response) => response.ok
+          ? response.json().then((urls) => {
+              repositories.value = urls.join("\n");
+              repositories_status.textContent = urls.length ? "Saved" : "Saved, none";
+            })
+          : response.text().then((text) => { repositories_status.textContent = text; }))
+        .catch(() => { repositories_status.textContent = "Couldn't reach the device"; });
     });
 
     const time_zone = document.getElementById("time_zone");

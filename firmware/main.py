@@ -231,6 +231,25 @@ index_fetch = fetch.AsyncFetch(INDEX_HOST)
 INSTALL_DIR = "/.install"
 install_state = None
 
+# Extra plugin repositories, listed alongside the official one above. Each is the
+# address of a folder laid out the same way: index.json, then a folder per plugin.
+# They're set on the settings page and kept in their own file, not config.py.
+REPOS_FILE = "/repositories.json"
+REPOS_MAX = 4
+
+# An extra repository's cached index bigger than this is skipped, not parsed. The
+# official one is 10 kB for 45 plugins.
+REPO_INDEX_MAX = 64 * 1024
+
+# Folder names an extra repository's plugin may have. Each becomes a folder under
+# /lib/plugins and goes into URLs and the pages unescaped.
+PLUGIN_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+# Each extra repository as (url, host, port, use_tls, base, cache file, AsyncFetch),
+# from load_repositories(), and the one whose index refreshes next
+extra_repos = []
+repo_turn = 0
+
 # delay between plugins
 delay = int(config.delay)
 
@@ -612,7 +631,8 @@ def device_settings(_request):
     # zones go as json and the page builds the options
     return render_template("html/settings.html", version=FIRMWARE,
                            delay_value=str(delay_value), delay_unit=delay_unit,
-                           time_zones=json.dumps(timezones.choices()))
+                           time_zones=json.dumps(timezones.choices()),
+                           repositories="\n".join(repo[0] for repo in extra_repos))
 
 
 @server.route("/install", methods=["GET", "POST"])
@@ -626,12 +646,8 @@ def install_page(request):
         if install_state is None or install_state["finished"] is True:
             # check the plugin is not already install
             if plugin not in config.plugins:
-                # the install page only offers what's in the cached index
-                try:
-                    with open(INDEX_CACHE) as file:
-                        name = json.load(file)["plugins"][plugin]
-                except (OSError, ValueError, KeyError):
-                    name = None
+                # the install page only offers what's in the cached indexes
+                name, repo = find_plugin(plugin)
 
                 install_state = {"plugin": plugin,
                                  "name": name,
@@ -640,7 +656,7 @@ def install_page(request):
                                  "finished": False,
                                  "error": None}
 
-                loop.create_task(install_plugin(plugin))
+                loop.create_task(install_plugin(plugin, repo))
 
         return redirect("/install", status=303)
 
@@ -911,12 +927,8 @@ def update_plugin(request):
 
     plugin = request.query.get("plugin")
 
-    # installed and in the cached index, as a manually written POST could name anything
-    try:
-        with open(INDEX_CACHE) as file:
-            name = json.load(file)["plugins"][plugin]
-    except (OSError, ValueError, KeyError):
-        name = None
+    # installed and in the cached indexes, as a manually written POST could name anything
+    name, repo = find_plugin(plugin)
 
     if plugin not in config.plugins or name is None:
         return "404 Not Found Buddy!", 404
@@ -931,7 +943,7 @@ def update_plugin(request):
                      "finished": False,
                      "error": None}
 
-    loop.create_task(install_plugin(plugin))
+    loop.create_task(install_plugin(plugin, repo))
     return "OK", 200
 
 
@@ -1048,6 +1060,213 @@ def thumbnail(_request, plugin):
     return response
 
 
+def parse_repo(url):
+    """(url, host, port, use_tls, base) for an extra repository's address, the
+    url tidied, or None if it isn't one. Takes the folder holding index.json or
+    index.json itself, over https or http, with a port or without. A github.com
+    repository's page becomes its branch's raw files, main unless it names one."""
+    url = url.strip()
+    if url.endswith("/index.json"):
+        url = url[:-11]
+    url = url.rstrip("/")
+
+    # it goes into request lines, URLs and the pages, so plain characters only
+    if len(url) > 200 or any(c in " \"'<>\\?#%" or not " " < c < "\x7f" for c in url):
+        return None
+
+    if url.startswith("https://"):
+        use_tls, rest = True, url[8:]
+    elif url.startswith("http://"):
+        use_tls, rest = False, url[7:]
+    else:
+        return None
+
+    host, path = (rest.split("/", 1) + [""])[:2]
+    port = None
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+        try:
+            port = int(port)
+        except ValueError:
+            return None
+        if not 0 < port < 65536:
+            return None
+    if not host:
+        return None
+
+    parts = path.split("/")
+    if host == "github.com" and all(parts) and (len(parts) == 2 or (len(parts) == 4 and parts[2] == "tree")):
+        branch = parts[3] if len(parts) == 4 else "main"
+        host, port, use_tls = "raw.githubusercontent.com", None, True
+        path = f"{parts[0]}/{parts[1]}/refs/heads/{branch}"
+
+    base = f"/{path}" if path else ""
+    address = host if port is None else f"{host}:{port}"
+    return f"{'https' if use_tls else 'http'}://{address}{base}", host, port, use_tls, base
+
+
+def repo_cache(url):
+    """The index cache file for an extra repository, named for its address so a
+    cache is never read as another repository's."""
+    h = 5381
+    for byte in url.encode():
+        h = (h * 33 + byte) & 0xFFFFFFFF
+    return f"/index-cache-{h:08x}.json"
+
+
+def stop_fetch(repo_fetch):
+    """Drop an extra repository's fetch. reset() alone would leave a download
+    cut off part way with its .part file still open, so the download's own
+    generator is closed first, which closes and deletes it."""
+    download = getattr(repo_fetch, "_fetch", None)
+    try:
+        if download is not None:
+            download.close()
+    except OSError:
+        pass
+    repo_fetch.reset()
+
+
+def set_repositories(urls):
+    """Use these extra repositories from now on. One already in use carries on
+    as it was, and the cached indexes of the rest are deleted."""
+    global extra_repos, repo_turn
+
+    old = {repo[0]: repo for repo in extra_repos}
+    repos = []
+    for url in urls:
+        repo = parse_repo(url) if isinstance(url, str) else None
+        if repo is None or len(repos) == REPOS_MAX or repo[0] in [r[0] for r in repos]:
+            continue
+        if repo[0] in old:
+            repos.append(old.pop(repo[0]))
+            continue
+
+        # fetched in the background like the official index, by refresh_extra_indexes()
+        cache = repo_cache(repo[0])
+        repo_fetch = fetch.AsyncFetch(repo[1], repo[2], repo[3])
+        repo_fetch.fetch(f"{repo[4]}/index.json", file=cache, interval=INDEX_INTERVAL)
+        repos.append(repo + (cache, repo_fetch))
+
+    for repo in old.values():
+        stop_fetch(repo[6])
+
+    extra_repos = repos
+    repo_turn = 0
+
+    # A current repository's .part can be open, so that stays
+    keep = [repo[5][1:] for repo in repos]
+    for name in os.listdir("/"):
+        if name.startswith("index-cache-") and name not in keep and name[:-5] not in keep:
+            try:
+                os.remove(f"/{name}")
+            except OSError:
+                pass
+
+
+def load_repositories():
+    try:
+        with open(REPOS_FILE) as file:
+            urls = json.load(file)["repositories"]
+    except (OSError, ValueError, KeyError, TypeError):
+        urls = []
+    set_repositories(urls if isinstance(urls, list) else [])
+
+
+@server.route("/repositories", methods=["POST"])
+def plugin_repositories(request):
+    """Set the extra repositories, one address per line. Answers with the list
+    as it was kept, tidied."""
+    urls = []
+    for line in request.form.get("value", "").split("\n"):
+        if not line.strip():
+            continue
+        repo = parse_repo(line)
+        if repo is None:
+            return f"Not a repository address: {line.strip()}".encode(), 400, "text/plain"
+        if repo[0] not in urls:
+            urls.append(repo[0])
+
+    if len(urls) > REPOS_MAX:
+        return f"{REPOS_MAX} repositories at most", 400, "text/plain"
+
+    with open(REPOS_FILE, "w") as file:
+        json.dump({"repositories": urls}, file)
+    set_repositories(urls)
+
+    return json.dumps(urls), 200, "application/json"
+
+
+def valid_plugin_name(plugin):
+    return isinstance(plugin, str) and 0 < len(plugin) <= 40 and all(c in PLUGIN_NAME_CHARS for c in plugin)
+
+
+def extra_indexes():
+    """Each extra repository's cached index that reads, as (position, plugins,
+    details). One that's missing, too big or malformed is passed over."""
+    for n, repo in enumerate(extra_repos):
+        try:
+            if os.stat(repo[5])[6] > REPO_INDEX_MAX:
+                continue
+            with open(repo[5]) as file:
+                index = json.load(file)
+            plugins = index["plugins"]
+            details = index.get("details", {})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, MemoryError):
+            continue
+        if isinstance(plugins, dict) and isinstance(details, dict):
+            yield n, plugins, details
+
+
+def add_extra_plugins(index):
+    """Add the extra repositories' plugins to the official index, each marked
+    with the repository it's from. A folder name the official index or an
+    earlier repository already has stays as it is, so a plugin's updates always
+    come from one place."""
+    if not extra_repos or not isinstance(index, dict) or not isinstance(index.get("plugins"), dict):
+        return
+
+    plugins = index["plugins"]
+    details = index.get("details")
+    if not isinstance(details, dict):
+        details = index["details"] = {}
+    source = {}
+
+    for n, extra_plugins, extra_details in extra_indexes():
+        for plugin, name in extra_plugins.items():
+            if plugin in plugins or not isinstance(name, str) or not valid_plugin_name(plugin):
+                continue
+            about = extra_details.get(plugin)
+            plugins[plugin] = name
+            details[plugin] = about if isinstance(about, dict) else {}
+            source[plugin] = n
+
+    index["repositories"] = [repo[0] for repo in extra_repos]
+    index["source"] = source
+
+
+def find_plugin(plugin):
+    """A plugin's display name in the cached indexes, or None, and the extra
+    repository it installs from, None for the official one. The official index
+    is asked first, as add_extra_plugins() lists them."""
+    try:
+        with open(INDEX_CACHE) as file:
+            plugins = json.load(file)["plugins"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+
+    if plugin in plugins:
+        return plugins[plugin], None
+
+    if valid_plugin_name(plugin):
+        for n, extra_plugins, _details in extra_indexes():
+            name = extra_plugins.get(plugin)
+            if isinstance(name, str):
+                return name, extra_repos[n]
+
+    return None, None
+
+
 @server.route("/index.json")
 def serve_index(_request):
     # serve the cached index; watch_connection() keeps it current in the background
@@ -1059,9 +1278,15 @@ def serve_index(_request):
         # nothing cached yet, tell the page to come back
         index = {"plugins": {}, "pending": True}
 
+    else:
+        # the extra repositories join the official list, but never hold it up
+        add_extra_plugins(index)
+
     # so the pages stop waiting for the catalogue while offline
     index["offline"] = connection != ONLINE
-    return json.dumps(index), 200, "application/json"
+
+    # as bytes, so Content-Length counts the bytes of a name like Bézier, not its characters
+    return json.dumps(index).encode(), 200, "application/json"
 
 
 @server.route("/install.json")
@@ -1127,6 +1352,44 @@ def set_connection(state):
         time_sync_at = time.ticks_ms()
 
 
+def refresh_extra_indexes():
+    """Keep the extra repositories' cached indexes fresh, a step at a time like
+    the official one. They take turns, and one doesn't start while the official
+    index or an install is downloading, so there's one more connection at most.
+    A failure is only reported: it never changes the connection state."""
+    global repo_turn
+
+    if not extra_repos:
+        return
+
+    repo_turn %= len(extra_repos)
+    url, repo_fetch = extra_repos[repo_turn][0], extra_repos[repo_turn][6]
+
+    busy = index_fetch.status == fetch.AsyncFetch.FETCHING or (install_state is not None and not install_state["finished"])
+    if busy and repo_fetch.status != fetch.AsyncFetch.FETCHING:
+        return
+
+    try:
+        status = repo_fetch.update()
+    except fetch.HTTPException as e:
+        # answered, just not with an index, so asked again in INDEX_INTERVAL
+        print("repository index failed:", url, e)
+        status = fetch.AsyncFetch.DONE
+    except Exception as e:  # noqa: BLE001
+        # anything at all from someone else's server, so it can't stop this task.
+        # AsyncFetch tries again after its RETRY_DELAY.
+        print("repository index failed:", url, e)
+        status = fetch.AsyncFetch.ERROR
+
+    if status == fetch.AsyncFetch.DONE:
+        # one connection each would stay open, and the server closes an idle one
+        # well before the next refresh anyway
+        repo_fetch.reset()
+
+    if status != fetch.AsyncFetch.FETCHING:
+        repo_turn += 1
+
+
 async def watch_connection():
     lost_at = time.ticks_ms()
     reconnects = 0
@@ -1145,6 +1408,8 @@ async def watch_connection():
                 lost_at = now
                 reconnects = 0
                 index_fetch.reset()
+                for repo in extra_repos:
+                    stop_fetch(repo[6])
                 set_connection(NO_WIFI)
 
             # cyw43 rejoins a short dropout by itself; a long one needs the radio restarted
@@ -1204,6 +1469,10 @@ async def watch_connection():
                 checks = 1
                 set_connection(NO_INTERNET)
 
+        # The extra repositories' indexes, whose failures are only their own
+        if connection == ONLINE:
+            refresh_extra_indexes()
+
         # Online by way of GitHub leaves the clock unset if NTP was what failed,
         # and a set one drifts over the weeks a board now stays on for. A failure
         # here says nothing new about the connection, so it only reschedules.
@@ -1213,11 +1482,16 @@ async def watch_connection():
         await asyncio.sleep_ms(100)
 
 
-async def install_plugin(plugin):
+async def install_plugin(plugin, repo=None):
 
-    install_fetch = fetch.AsyncFetch(INDEX_HOST)
+    # from the official repository, or the extra one find_plugin() found it in
+    if repo is None:
+        install_fetch = fetch.AsyncFetch(INDEX_HOST)
+        plugin_base = f"{INDEX_BASE}/{plugin}/"
+    else:
+        install_fetch = fetch.AsyncFetch(repo[1], repo[2], repo[3])
+        plugin_base = f"{repo[4]}/{plugin}/"
 
-    plugin_base = f"{INDEX_BASE}/{plugin}/"
     temp_location = f"{INSTALL_DIR}/{plugin}"
     package_file = "package.json"
 
@@ -1732,6 +2006,7 @@ display.set_blocking(False)
 
 loop.create_task(draw())
 if not setup_mode:
+    load_repositories()
     loop.create_task(watch_connection())
 loop.create_task(flush_config())
 server.run(host="0.0.0.0", port=80)

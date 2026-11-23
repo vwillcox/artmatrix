@@ -39,6 +39,25 @@
     var installed = [];
     var installing = null;
     var thumbnail_base = document.getElementById("plugin-grid").dataset.thumbnails;
+    // the extra repositories' addresses, and the one each of their plugins is from
+    var repositories = [];
+    var sources = {};
+
+    // where a plugin is from: the address of an extra repository, or null for Pimoroni's
+    function repository(plugin) {
+        return Object.prototype.hasOwnProperty.call(sources, plugin) ? repositories[sources[plugin]] : null;
+    }
+
+    // owner/repo for one on GitHub, otherwise its host
+    function repositoryLabel(url) {
+        try {
+            var address = new URL(url);
+            var parts = address.pathname.split("/").filter(Boolean);
+            return address.hostname === "raw.githubusercontent.com" && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : address.host;
+        } catch (e) {
+            return url;
+        }
+    }
 
     function displayName(plugin) {
         return plugin_names[plugin] || plugin
@@ -66,6 +85,8 @@
             plugin_names = data.plugins || {};
             // an index cached before details existed has none until its next refresh
             details = data.details || {};
+            repositories = data.repositories || [];
+            sources = data.source || {};
             status.hidden = true;
             return loadInstalled().then(renderGrid);
         });
@@ -127,7 +148,7 @@
             radio.addEventListener("change", updateChoice);
 
             var img = document.createElement("img");
-            img.src = `${thumbnail_base}/${plugin}/thumbnail.png`;
+            img.src = `${repository(plugin) || thumbnail_base}/${plugin}/thumbnail.png`;
             img.alt = "";
             img.loading = "lazy";
             img.width = 128;
@@ -152,6 +173,14 @@
             var author = document.createElement("span");
             author.className = "author";
             author.textContent = about.author ? `by ${about.author}` : "";
+
+            // a plugin from an extra repository says which, under its author
+            var from = repository(plugin);
+            if (from) {
+                if (about.author) author.append(document.createElement("br"));
+                author.append(`from ${repositoryLabel(from)}`);
+                author.style.overflowWrap = "anywhere";
+            }
 
             card.append(radio, img, name, description, author);
 
