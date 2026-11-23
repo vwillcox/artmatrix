@@ -5,6 +5,7 @@ import gc
 import json
 import math
 import os
+import socket
 import sys
 import time
 
@@ -47,6 +48,26 @@ def provision_buttons_held(duration):
 
 
 force_provisioning = provision_buttons_held(PROVISION_HOLD)
+
+try:
+    import config
+except (ImportError, SyntaxError):
+    # missing or corrupt, so start again from the defaults
+    with open("/defaults/config.py") as infile, open("config.py", "w") as outfile:
+        outfile.write(infile.read())
+    import config
+
+# Before set up, or with A and C held: the setup network runs from the end of boot
+# until a reset, and the setup screen shows while a phone is on it
+setup_mode = force_provisioning or not getattr(config, "provisioned", False)
+
+import wifi  # noqa E402
+
+# Start joining before the splash. The radio takes about a second to load, but
+# the join itself carries on in the background, so the splash's 1.35 s comes off
+# the wait for Wi-Fi rather than going before it.
+if not setup_mode:
+    wifi.connect()
 
 # run the plash screen and store a copy of the last frame
 static_splash = splash.run()
@@ -102,18 +123,6 @@ def apply_state(surface, state):
 
 loop = asyncio.get_event_loop()
 
-try:
-    import config
-except (ImportError, SyntaxError):
-    # missing or corrupt, so start again from the defaults
-    with open("/defaults/config.py") as infile, open("config.py", "w") as outfile:
-        outfile.write(infile.read())
-    import config
-
-# Before set up, or with A and C held: the setup network runs from the end of boot
-# until a reset, and the setup screen shows while a phone is on it
-setup_mode = force_provisioning or not getattr(config, "provisioned", False)
-
 
 def migrate_config():
     defaults = {}
@@ -141,7 +150,6 @@ def migrate_config():
 migrate_config()
 
 import timezones  # noqa E402
-import wifi  # noqa E402
 from qr_screen import draw_qr_screen  # noqa E402
 
 # How long boot waits for Wi-Fi before starting the plugins anyway
@@ -157,8 +165,18 @@ connection = NO_WIFI
 RECONNECT_DELAYS = (30, 60)
 
 # Seconds between internet checks while there's Wi-Fi but no internet. Each
-# check can hold the display for a DNS lookup, so they spread out.
-CHECK_DELAYS = (60, 120, 300, 900)
+# check can hold the display for a DNS lookup, so they spread out. The first
+# come quickly: a network often drops the first few packets after a join, and
+# waiting a minute for that left clocks blank long after the Wi-Fi was up.
+CHECK_DELAYS = (5, 15, 60, 120, 300, 900)
+
+# NTP tries at boot before the plugins start without the time. Each failed try
+# waits a second, and up to four were lost straight after a join on a test.
+BOOT_SYNC_TRIES = 4
+
+# Seconds between clock syncs once it's set, for the RTC's drift. Failed syncs
+# are retried on CHECK_DELAYS instead.
+RESYNC_INTERVAL = 24 * 60 * 60
 
 # The icon drawn over the plugins while not online: the splash's Wi-Fi icon on
 # a half-transparent black rounded box, ICON_INSET in from the top right
@@ -238,6 +256,16 @@ display_names = {}
 brightness = int(config.brightness)
 display.set_brightness(config.brightness / 100)
 display.set_ambient(config.ambient_leds)
+
+# Switched off over the network (by a voice assistant at bedtime, say) the panel
+# and ambient LEDs go dark and the plugins pause, but Wi-Fi and the clock stay
+# up, so it's straight back on in the morning. Not saved: a power cut brings it
+# back on, rather than leaving a board that looks dead.
+display_on = True
+
+# When the clock is next due a sync, and the syncs that have failed in a row
+time_sync_at = 0
+time_sync_failures = 0
 
 # Per-plugin image state, and which plugin currently occupies each surface
 plugin_state = {}
@@ -619,6 +647,18 @@ def install_page(request):
     return render_template("html/install.html", thumbnail_base=THUMBNAIL_BASE)
 
 
+def reboot(_timer=None):
+    # Leave the network first. An access point still holding the old association
+    # took 8.6 s to let the board back on, against 2.9 s after a clean leave.
+    try:
+        if wifi.wlan is not None:
+            wifi.wlan.disconnect()
+            time.sleep_ms(300)
+    except OSError:
+        pass
+    machine.reset()
+
+
 @server.route("/reboot", methods=["POST"])
 def device_reboot(_request):
 
@@ -626,7 +666,7 @@ def device_reboot(_request):
         return "A plugin is still installing. Go back and reboot once it has finished.", 409, "text/plain"
 
     # reset after the response has gone out, or the browser waits on a dead connection
-    machine.Timer(mode=machine.Timer.ONE_SHOT, period=1000, callback=lambda _t: machine.reset())
+    machine.Timer(mode=machine.Timer.ONE_SHOT, period=1000, callback=reboot)
 
     return render_template("html/rebooting.html")
 
@@ -696,11 +736,69 @@ def device_brightness(request):
     # write it
     write_config()
 
-    # bop it, wait no, set it!
-    display.set_brightness(config.brightness / 100)
+    # bop it, wait no, set it! A level picked while it's switched off brings it back.
+    set_display(display_on or config.brightness > 0)
 
     # the settings page sets this in the background, it has nothing to show
     return "", 204
+
+
+def set_display(on):
+    """Switch the display on or off. On shows config.brightness."""
+    global display_on, last_changed
+
+    if on and not display_on:
+        # the plugin showing gets a whole turn, not what was left of it last night
+        last_changed = time.time()
+
+    display_on = on
+    display.set_brightness(config.brightness / 100 if on else 0)
+
+
+SWITCH_VALUES = {"1": True, "true": True, "on": True, "0": False, "false": False, "off": False}
+
+
+def display_status():
+    return json.dumps({"on": display_on, "brightness": config.brightness}), 200, "application/json"
+
+
+@server.route("/display", methods=["GET", "POST"])
+def device_display(request):
+    """For home automation. GET says whether it's on. POST with on=1 or 0
+    switches it, and with brightness=1 to 100 sets the level and switches it on,
+    unless on=0 comes with it. Both answer with the state it's left in."""
+    if request.method == "GET":
+        return display_status()
+
+    on = request.query.get("on")
+    level = request.query.get("brightness")
+
+    if on is None and level is None:
+        return "Give on=1 or 0, or brightness=1 to 100", 400, "text/plain"
+
+    if on is None:
+        on = True
+    else:
+        on = SWITCH_VALUES.get(on.lower())
+        if on is None:
+            return "on should be 1 or 0", 400, "text/plain"
+
+    if level is not None:
+        try:
+            level = int(level)
+        except ValueError:
+            level = 0
+        if not 1 <= level <= 100:
+            return "brightness should be 1 to 100", 400, "text/plain"
+        config.brightness = level
+        write_config()
+    elif on and config.brightness == 0:
+        # saved as Off on the settings page, which on can't mean
+        config.brightness = 100
+        write_config()
+
+    set_display(on)
+    return display_status()
 
 
 DELAY_UNITS = {"seconds": 1, "minutes": 60, "hours": 3600}
@@ -982,19 +1080,37 @@ def serve_install_status(_request):
 def sync_time():
     """Set the clock from NTP, which doubles as the check for the internet.
     Returns None once synced, or the error."""
+    global time_sync_at, time_sync_failures
+
     try:
-        # an address, so ntptime doesn't look the name up on every check
-        ntptime.host = fetch.resolve(NTP_HOST, 123)[-1][0]
+        if time_sync_failures:
+            # The cached server can be one that's stopped answering, and the
+            # cache is kept across reboots and judged by a clock that NTP never
+            # set, so it would be tried for good. Each lookup of the pool hands
+            # out another server.
+            ntptime.host = socket.getaddrinfo(NTP_HOST, 123)[0][-1][0]
+        else:
+            # an address, so ntptime doesn't look the name up on every check
+            ntptime.host = fetch.resolve(NTP_HOST, 123)[-1][0]
         ntptime.settime()
         error = None
     except (OSError, OverflowError, ValueError) as e:
         error = e
 
+    # the next sync while online: a day on, or soon if this one failed
+    if error is None:
+        time_sync_failures = 0
+        wait = RESYNC_INTERVAL
+    else:
+        wait = CHECK_DELAYS[min(time_sync_failures, len(CHECK_DELAYS) - 1)]
+        time_sync_failures += 1
+    time_sync_at = time.ticks_add(time.ticks_ms(), wait * 1000)
+
     return error
 
 
 def set_connection(state):
-    global connection
+    global connection, time_sync_at, time_sync_failures
 
     was_online = connection == ONLINE
     connection = state
@@ -1003,6 +1119,12 @@ def set_connection(state):
     # plugins that need the internet join or leave the rotation
     if was_online != (state == ONLINE):
         pick_rotation()
+
+    # Online by way of GitHub, with NTP still failing. The internet is there, so
+    # the clock's retries start again from the quick end, on a fresh server.
+    if state == ONLINE and time_sync_failures:
+        time_sync_failures = 1
+        time_sync_at = time.ticks_ms()
 
 
 async def watch_connection():
@@ -1081,6 +1203,12 @@ async def watch_connection():
                 check_at = time.ticks_add(time.ticks_ms(), CHECK_DELAYS[0] * 1000)
                 checks = 1
                 set_connection(NO_INTERNET)
+
+        # Online by way of GitHub leaves the clock unset if NTP was what failed,
+        # and a set one drifts over the weeks a board now stays on for. A failure
+        # here says nothing new about the connection, so it only reschedules.
+        if connection == ONLINE and time.ticks_diff(time.ticks_ms(), time_sync_at) >= 0:
+            sync_time()
 
         await asyncio.sleep_ms(100)
 
@@ -1476,6 +1604,13 @@ async def draw():
             builtins.screen = surfaces[0]
             provisioning.draw()
             await flip(0)
+        elif not display_on:
+            # Nothing runs while it's off. A new brightness only reaches the
+            # panel with the next flip, so the frame showing is flipped again
+            # now and then rather than every frame: dark from the first one.
+            await flip(255 if current_slot else 0)
+            await asyncio.sleep_ms(250)
+            continue
         elif modules:
             name, module = modules[current_plugin]
 
@@ -1529,16 +1664,22 @@ async def draw():
 
         await asyncio.sleep_ms(0)
 
-# One attempt, then the plugins start whatever happened. watch_connection()
-# carries on from there. Setup mode skips it and runs its own network.
+# One join, started before the splash, then the plugins start whatever happened.
+# watch_connection() carries on from there. Setup mode skips it and runs its own
+# network.
 if not setup_mode:
     screen.blit(static_splash, vec2(0, 0))
     draw_wifi_icon(screen, screen.width / 2, 23, False, "Connecting")
     display.update()
 
-    wifi.connect()
     if wait_for_wifi(time.ticks_add(time.ticks_ms(), WIFI_DEADLINE * 1000)):
-        connection = ONLINE if sync_time() is None else NO_INTERNET
+        # NTP's first packets after a join are often lost, so a few goes. A
+        # failed lookup means DNS is down, and another would only wait as long.
+        for _ in range(BOOT_SYNC_TRIES):
+            error = sync_time()
+            if error is None or (isinstance(error, OSError) and isinstance(error.errno, int) and error.errno < 0):
+                break
+        connection = ONLINE if error is None else NO_INTERNET
 
 print("connection:", CONNECTION_NAMES[connection])
 
