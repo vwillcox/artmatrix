@@ -308,6 +308,22 @@
         .join(' ');
     }
 
+    var indexTimer = null;
+
+    // the list draws again once newer lists have arrived, for any new update buttons
+    function awaitIndex(attempt = 0) {
+        clearTimeout(indexTimer);
+        indexTimer = setTimeout(() => {
+            fetch("/index.json")
+            .then((response) => response.json())
+            .then((index) => {
+                if (!index.updating) loadPluginList();
+                else if (attempt < 10) awaitIndex(attempt + 1);
+            })
+            .catch(() => {});
+        }, 2000);
+    }
+
     // Re-fetch just the plugin list after a mutation. A full page reload cost the
     // stylesheet again for every click.
     function loadPluginList() {
@@ -489,6 +505,8 @@
                     list.appendChild(item);
                 }
             }
+            if (index.updating) awaitIndex();
+
             return data.plugins;
         });
     }

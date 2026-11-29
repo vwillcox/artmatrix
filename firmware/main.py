@@ -77,8 +77,11 @@ del splash
 del sys.modules["splash"]
 gc.collect()
 
-# Override phew setting a low threshold.
-gc.threshold(1024 * 1024)
+# Override phew setting a low threshold. A collection holds up the frame it lands
+# in, so no threshold at all: it would count memory that's handed straight back,
+# which drawing gets through quickly. Collect when there's none left, and at each
+# plugin switch, which in rotation comes first.
+gc.threshold(-1)
 
 # Keep the request log on the console only. Writing it takes the multicore
 # lockout, so a per-request flash append stalls both cores and wears flash for
@@ -213,7 +216,11 @@ INDEX_HOST = "raw.githubusercontent.com"
 INDEX_BASE = "/pimoroni/artmatrix-plugins/refs/heads/main"
 INDEX_PATH = f"{INDEX_BASE}/index.json"
 INDEX_CACHE = "/index-cache.json"
-INDEX_INTERVAL = 15 * 60
+# The plugin lists are downloaded when a web page asks for them and at no other
+# time, as each download stalls the picture (TLS, then flash). Seconds after one
+# before a page asking gets them downloaded again, or retried if it failed.
+INDEX_FRESH = 5 * 60
+INDEX_RETRY = 30
 
 # the server name ntptime ships with, kept before sync_time() swaps in its address
 NTP_HOST = ntptime.host
@@ -227,7 +234,11 @@ FIRMWARE = version.BUILD or version.DATE
 # The index is fetched in the background and served from the cache. A blocking
 # requests.get() here froze the display and every other connection for the whole
 # TLS round trip, on every settings page load.
-index_fetch = fetch.AsyncFetch(INDEX_HOST)
+indexes_busy = False
+# when they were last downloaded, by time.time(), None for due now
+indexes_at = None
+# set by a failed download, for watch_connection() to check the internet
+index_failed = False
 INSTALL_DIR = "/.install"
 install_state = None
 
@@ -245,10 +256,9 @@ REPO_INDEX_MAX = 64 * 1024
 # /lib/plugins and goes into URLs and the pages unescaped.
 PLUGIN_NAME_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
-# Each extra repository as (url, host, port, use_tls, base, cache file, AsyncFetch),
-# from load_repositories(), and the one whose index refreshes next
+# Each extra repository as (url, host, port, use_tls, base, cache file), from
+# load_repositories()
 extra_repos = []
-repo_turn = 0
 
 # delay between plugins
 delay = int(config.delay)
@@ -578,7 +588,7 @@ def resync_modules():
     showing = modules[current_plugin][0]
     modules.sort(key=lambda entry: enabled_plugins.index(entry[0]))
 
-    # prev_plugin indexes the list as it was, so drop any transition in flight.
+    # A fade's slots belong to the order as it was, so drop any transition in flight.
     # Surface ownership stands: it's the same set of plugins on the same surfaces.
     fading = False
     current_plugin = [entry[0] for entry in modules].index(showing)
@@ -1114,50 +1124,29 @@ def repo_cache(url):
     return f"/index-cache-{h:08x}.json"
 
 
-def stop_fetch(repo_fetch):
-    """Drop an extra repository's fetch. reset() alone would leave a download
-    cut off part way with its .part file still open, so the download's own
-    generator is closed first, which closes and deletes it."""
-    download = getattr(repo_fetch, "_fetch", None)
-    try:
-        if download is not None:
-            download.close()
-    except OSError:
-        pass
-    repo_fetch.reset()
-
-
 def set_repositories(urls):
-    """Use these extra repositories from now on. One already in use carries on
-    as it was, and the cached indexes of the rest are deleted."""
-    global extra_repos, repo_turn
+    """Use these extra repositories from now on, and delete the cached indexes of
+    any others."""
+    global extra_repos, indexes_at
 
-    old = {repo[0]: repo for repo in extra_repos}
     repos = []
     for url in urls:
         repo = parse_repo(url) if isinstance(url, str) else None
         if repo is None or len(repos) == REPOS_MAX or repo[0] in [r[0] for r in repos]:
             continue
-        if repo[0] in old:
-            repos.append(old.pop(repo[0]))
-            continue
+        repos.append(repo + (repo_cache(repo[0]),))
 
-        # fetched in the background like the official index, by refresh_extra_indexes()
-        cache = repo_cache(repo[0])
-        repo_fetch = fetch.AsyncFetch(repo[1], repo[2], repo[3])
-        repo_fetch.fetch(f"{repo[4]}/index.json", file=cache, interval=INDEX_INTERVAL)
-        repos.append(repo + (cache, repo_fetch))
-
-    for repo in old.values():
-        stop_fetch(repo[6])
-
+    # a new repository's list is wanted the next time a page asks
+    if repos != extra_repos:
+        indexes_at = None
     extra_repos = repos
-    repo_turn = 0
 
-    # A current repository's .part can be open, so that stays
     keep = [repo[5][1:] for repo in repos]
     for name in os.listdir("/"):
-        if name.startswith("index-cache-") and name not in keep and name[:-5] not in keep:
+        # a .part can be open while the lists are downloading, so those stay
+        if indexes_busy and name.endswith(".part"):
+            continue
+        if name.startswith("index-cache-") and name not in keep:
             try:
                 os.remove(f"/{name}")
             except OSError:
@@ -1269,7 +1258,9 @@ def find_plugin(plugin):
 
 @server.route("/index.json")
 def serve_index(_request):
-    # serve the cached index; watch_connection() keeps it current in the background
+    # asking is what downloads the lists, and the cache answers meanwhile
+    refresh_indexes()
+
     try:
         with open(INDEX_CACHE, "r") as file:
             index = json.load(file)
@@ -1281,6 +1272,9 @@ def serve_index(_request):
     else:
         # the extra repositories join the official list, but never hold it up
         add_extra_plugins(index)
+
+    # the pages show what's cached now, and look again for newer lists
+    index["updating"] = indexes_busy
 
     # so the pages stop waiting for the catalogue while offline
     index["offline"] = connection != ONLINE
@@ -1352,53 +1346,65 @@ def set_connection(state):
         time_sync_at = time.ticks_ms()
 
 
-def refresh_extra_indexes():
-    """Keep the extra repositories' cached indexes fresh, a step at a time like
-    the official one. They take turns, and one doesn't start while the official
-    index or an install is downloading, so there's one more connection at most.
-    A failure is only reported: it never changes the connection state."""
-    global repo_turn
+def refresh_indexes():
+    """Start downloading the plugin lists, unless they're on their way already or
+    were downloaded a short while ago. The web pages are what ask."""
+    global indexes_busy, indexes_at
 
-    if not extra_repos:
+    if indexes_busy or connection != ONLINE:
         return
 
-    repo_turn %= len(extra_repos)
-    url, repo_fetch = extra_repos[repo_turn][0], extra_repos[repo_turn][6]
-
-    busy = index_fetch.status == fetch.AsyncFetch.FETCHING or (install_state is not None and not install_state["finished"])
-    if busy and repo_fetch.status != fetch.AsyncFetch.FETCHING:
+    # a clock that's been set back counts as stale, not as fresh for years
+    if indexes_at is not None and 0 <= time.time() - indexes_at < INDEX_FRESH:
         return
+
+    indexes_busy = True
+    indexes_at = time.time()
+    loop.create_task(download_indexes())
+
+
+async def download_indexes():
+    """Fetch the official index, then each extra repository's, one connection at
+    a time and not while an install has one open. A failed one leaves its cache
+    as it was."""
+    global indexes_busy, indexes_at, index_failed
+
+    wanted = [(INDEX_HOST, None, True, INDEX_PATH, INDEX_CACHE)]
+    wanted += [(host, port, use_tls, f"{base}/index.json", cache)
+               for _url, host, port, use_tls, base, cache in extra_repos]
 
     try:
-        status = repo_fetch.update()
-    except fetch.HTTPException as e:
-        # answered, just not with an index, so asked again in INDEX_INTERVAL
-        print("repository index failed:", url, e)
-        status = fetch.AsyncFetch.DONE
-    except Exception as e:  # noqa: BLE001
-        # anything at all from someone else's server, so it can't stop this task.
-        # AsyncFetch tries again after its RETRY_DELAY.
-        print("repository index failed:", url, e)
-        status = fetch.AsyncFetch.ERROR
+        for host, port, use_tls, path, cache in wanted:
+            while install_state is not None and not install_state["finished"]:
+                await asyncio.sleep_ms(200)
 
-    if status == fetch.AsyncFetch.DONE:
-        # one connection each would stay open, and the server closes an idle one
-        # well before the next refresh anyway
-        repo_fetch.reset()
-
-    if status != fetch.AsyncFetch.FETCHING:
-        repo_turn += 1
+            download = fetch.AsyncFetch(host, port, use_tls)
+            try:
+                download.fetch(path, file=cache)
+                while download.update() == fetch.AsyncFetch.FETCHING:
+                    await asyncio.sleep_ms(100)
+            except Exception as e:  # noqa: BLE001
+                # anything at all from someone else's server
+                print("plugin list failed:", host, path, e)
+                indexes_at = time.time() - INDEX_FRESH + INDEX_RETRY
+                # an extra repository's failure is only its own
+                if cache == INDEX_CACHE:
+                    index_failed = True
+            finally:
+                download.reset()
+    finally:
+        indexes_busy = False
 
 
 async def watch_connection():
+    global index_failed
+
     lost_at = time.ticks_ms()
     reconnects = 0
 
     # boot has just tried NTP, so the first check waits
     check_at = time.ticks_add(time.ticks_ms(), CHECK_DELAYS[0] * 1000)
     checks = 1
-
-    index_fetch.fetch(INDEX_PATH, file=INDEX_CACHE, interval=INDEX_INTERVAL)
 
     while True:
         now = time.ticks_ms()
@@ -1407,9 +1413,6 @@ async def watch_connection():
             if connection != NO_WIFI:
                 lost_at = now
                 reconnects = 0
-                index_fetch.reset()
-                for repo in extra_repos:
-                    stop_fetch(repo[6])
                 set_connection(NO_WIFI)
 
             # cyw43 rejoins a short dropout by itself; a long one needs the radio restarted
@@ -1433,12 +1436,12 @@ async def watch_connection():
                 online = error is None
 
                 # A network that blocks NTP can still reach GitHub. A failed
-                # lookup, a negative lwIP code, means DNS is down, and the index
+                # lookup, a negative lwIP code, means DNS is down, and GitHub's
                 # lookup would block for as long again.
                 dns_down = isinstance(error, OSError) and isinstance(error.errno, int) and error.errno < 0
                 if not online and not dns_down:
                     probe = fetch.AsyncFetch(INDEX_HOST)
-                    probe.fetch(INDEX_PATH, file=INDEX_CACHE)
+                    probe.fetch(INDEX_PATH, method="HEAD")
                     try:
                         while probe.update() == fetch.AsyncFetch.FETCHING:
                             await asyncio.sleep_ms(100)
@@ -1456,22 +1459,14 @@ async def watch_connection():
             await asyncio.sleep(1)
             continue
 
-        # Online, so keep the index cache fresh. A failed refresh leaves the
-        # previous cache in place.
-        try:
-            index_fetch.update()
-        except (OSError, ValueError, fetch.HTTPException) as e:
-            print("index refresh failed:", e)
-
-            # one unreachable host could be just that host, so check NTP as well
+        # A plugin list that couldn't be downloaded: one unreachable host could be
+        # just that host, so check NTP as well
+        if index_failed:
+            index_failed = False
             if sync_time() is not None:
                 check_at = time.ticks_add(time.ticks_ms(), CHECK_DELAYS[0] * 1000)
                 checks = 1
                 set_connection(NO_INTERNET)
-
-        # The extra repositories' indexes, whose failures are only their own
-        if connection == ONLINE:
-            refresh_extra_indexes()
 
         # Online by way of GitHub leaves the clock unset if NTP was what failed,
         # and a set one drifts over the weeks a board now stays on for. A failure
@@ -1707,22 +1702,18 @@ FADE_DURATION = 500
 fade_start = 0
 fading = False
 current_slot = 0
-prev_plugin = 0
-prev_slot = 1
 
-# A fade renders both plugins per frame. Where that pair is too expensive the
-# outgoing one holds its last frame instead: it is the one being left, and a
-# steady frame rate reads better than its final half second of animation.
-FRAME_BUDGET_MS = 25
-frame_ms = 0
-fade_animate_prev = True
+# A fade blends two still pictures, the outgoing plugin's last frame and the
+# incoming one's first, so it runs as smoothly as core1 can flip however long
+# the plugins take to draw. incoming_blank is the incoming surface's sample()
+# before it drew.
+incoming_blank = 0
 
 
 def reset_transition():
-    global fading, current_slot, prev_slot, last_changed
+    global fading, current_slot, last_changed
     fading = False
     current_slot = 0
-    prev_slot = 1
     slot_owner[0] = slot_owner[1] = None
     last_changed = time.time()
 
@@ -1824,17 +1815,15 @@ async def flip(blend, slots=(), label_slot=None):
 
 
 def start_transition():
-    global current_plugin, current_slot, prev_plugin, prev_slot, fade_start, fading, last_changed
-    global fade_animate_prev
+    global current_plugin, current_slot, fade_start, fading, last_changed, incoming_blank
 
-    prev_plugin = current_plugin
     prev_slot = current_slot
+    outgoing_direct = modules[current_plugin][0] in direct_framebuffer
 
     current_plugin = (current_plugin + 1) % len(modules)
+    name, module = modules[current_plugin]
 
-    outgoing_direct = modules[prev_plugin][0] in direct_framebuffer
-
-    if modules[current_plugin][0] in direct_framebuffer:
+    if name in direct_framebuffer:
         # it writes surface 0 whatever surface it is handed, so that is its slot
         current_slot = 0
     else:
@@ -1844,30 +1833,26 @@ def start_transition():
     # so those transitions cut instead of blending.
     fading = current_slot != prev_slot and not (outgoing_direct and prev_slot != 0)
 
-    # Decided once, from the frame rate going in, so it can't oscillate between
-    # animating and holding across the fade.
-    fade_animate_prev = frame_ms <= FRAME_BUDGET_MS
-
     if fading:
         # Draw the incoming plugin before any of it is shown. bind() clears its
-        # surface, and a frame limiter can skip the first update, so otherwise
-        # the fade opens by blending toward black.
-        run_plugin(modules[current_plugin][0], modules[current_plugin][1], current_slot)
-
-    fade_start = time.ticks_ms()
-    last_changed = time.time()
+        # surface, so what it looks like then tells whether the plugin drew.
+        bind(name, current_slot)
+        incoming_blank = sample(surfaces[current_slot])
+        run_plugin(name, module, current_slot)
 
     gc.collect()
 
+    # timed from here, or a slow first draw is over part of the fade unseen
+    fade_start = time.ticks_ms()
+    last_changed = time.time()
+
 
 async def draw():
-    global fading, current_slot, frame_ms, label_name, label_start, label_text
+    global fading, current_slot, label_name, label_start, label_text
 
     reset_transition()
 
     while True:
-        frame_start = time.ticks_ms()
-
         setup_screen = setup_mode and (not modules or provisioning.phone_joined
                                        or provisioning.status_line != provisioning.WAITING)
 
@@ -1897,12 +1882,11 @@ async def draw():
                 progress = min(1.0, time.ticks_diff(time.ticks_ms(), fade_start) / FADE_DURATION)
                 mix = int(255 * easeOutCubic(progress))
 
-                # Both plugins animate through the fade; core1 composites. The
-                # outgoing one holds its last frame if the pair costs too much.
-                if fade_animate_prev:
-                    prev_name, prev_module = modules[prev_plugin]
-                    run_plugin(prev_name, prev_module, prev_slot)
-                run_plugin(name, module, current_slot)
+                # Both pictures hold still while core1 blends them. A frame
+                # limiter can skip the first update, so one that hasn't drawn yet
+                # is still called, or the fade would blend toward black.
+                if sample(surfaces[current_slot]) == incoming_blank:
+                    run_plugin(name, module, current_slot)
 
                 if progress >= 1.0:
                     fading = False
@@ -1933,8 +1917,6 @@ async def draw():
             else:
                 draw_qr_screen("Nothing to show", "Scan for plugins")
             await flip(0)
-
-        frame_ms = time.ticks_diff(time.ticks_ms(), frame_start)
 
         await asyncio.sleep_ms(0)
 

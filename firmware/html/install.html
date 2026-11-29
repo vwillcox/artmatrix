@@ -66,7 +66,7 @@
         .join(' ');
     }
 
-    // retried like the settings page, a cold boot answers "pending" at first
+    // retried while the board has nothing cached yet, which it answers as "pending"
     function loadIndex(attempt = 0) {
         var status = document.getElementById("grid-status");
 
@@ -81,6 +81,11 @@
                 if (attempt < 10) setTimeout(() => loadIndex(attempt + 1), 2000);
                 else status.textContent = "The plugin list couldn't be fetched. Try again in a minute.";
                 return;
+            }
+            // what's cached shows at once, then again when newer lists have arrived
+            if (data.updating && attempt < 10) {
+                setTimeout(() => loadIndex(attempt + 1), 2000);
+                if (attempt > 0) return;
             }
             plugin_names = data.plugins || {};
             // an index cached before details existed has none until its next refresh
