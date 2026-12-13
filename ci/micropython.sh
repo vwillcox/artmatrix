@@ -166,6 +166,15 @@ function ci_cmake_configure {
         cp -R "$CI_BUILD_ROOT/artmatrix-plugins/$PLUGIN" "$CI_PROJECT_ROOT/firmware/lib/plugins/" || return 1
     done
 
+    # copies of the custom main.py and pages for the ROMFS, which the frozen
+    # custom_install.py puts onto the filesystem, so the firmware-only .uf2
+    # brings them too. main.py goes as main.txt, or the ROMFS build compiles it
+    rm -rf "$CI_PROJECT_ROOT/romfs/custom"
+    mkdir -p "$CI_PROJECT_ROOT/romfs/custom/html"
+    cp "$CI_PROJECT_ROOT/firmware/main.py" "$CI_PROJECT_ROOT/romfs/custom/main.txt" || return 1
+    cp "$CI_PROJECT_ROOT/firmware/html/settings.html" "$CI_PROJECT_ROOT/firmware/html/install.html" \
+        "$CI_PROJECT_ROOT/romfs/custom/html/" || return 1
+
     cmake -S $CI_BUILD_ROOT/micropython/ports/rp2 -B "$BUILD_DIR" \
     -DPICOTOOL_FORCE_FETCH_FROM_GIT=1 \
     -DPICO_BUILD_DOCS=0 \

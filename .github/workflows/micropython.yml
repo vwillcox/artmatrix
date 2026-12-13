@@ -11,6 +11,9 @@ jobs:
     name: MicroPython ${{ matrix.name }}
     runs-on: ubuntu-24.04
     continue-on-error: true
+    # the release steps attach the .uf2 files to the release
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:

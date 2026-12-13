@@ -56,3 +56,4 @@ firmware/lib/plugins/
 # Other cruft
 venv
 .vscode
+romfs/custom/
