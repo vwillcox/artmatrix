@@ -33,39 +33,64 @@ support it: report problems on this fork, not to Pimoroni.
 
 ## Installing
 
-There's no reflashing. Only three files on the board's own storage change: `main.py`,
-`html/settings.html` and `html/install.html`. Your plugins, settings and Wi-Fi details stay as
-they are.
+It installs just like Pimoroni's firmware. Each release has two files, the same two flavours
+as theirs:
 
-1. Check that your Art Matrix runs Pimoroni's **v1.0.0** firmware: it shows under **Firmware**
-   near the bottom of the settings page. If it shows something else, see
-   [Updating/Reflashing Firmware](../README.md#updatingreflashing-firmware) in the README.
-2. Download the zip from this fork's
-   [latest release](https://github.com/vwillcox/artmatrix/releases/latest) and unzip it, or
-   clone this repository and use the files in `firmware/`.
-3. Connect your Art Matrix to your computer with a USB-C cable.
-4. Copy the three files with [mpremote](https://docs.micropython.org/en/latest/reference/mpremote.html).
-   `uvx mpremote` runs it without installing it, if you have [uv](https://docs.astral.sh/uv/).
-   `pip install mpremote` works too, then type `mpremote` instead of `uvx mpremote`. Run these
-   from the folder holding `main.py`:
+- `artmatrix-vX.X.X-customN-micropython.uf2` is the firmware only. It installs the custom
+  firmware and **keeps** your Wi-Fi details, settings and plugins. This is the one you want.
+- `artmatrix-vX.X.X-customN-micropython-with-filesystem.uf2` is a complete firmware and
+  filesystem image, with the default plugins and settings. It will **replace** your Wi-Fi
+  details, settings and any plugins you've installed!
 
-   ```sh
-   # keep the board's own copies first
-   mkdir -p backup/html
-   uvx mpremote cp :main.py backup/main.py
-   uvx mpremote cp :html/settings.html backup/html/settings.html
-   uvx mpremote cp :html/install.html backup/html/install.html
+Download one from the [latest release](https://github.com/vwillcox/artmatrix/releases/latest),
+then:
 
-   # then copy the new ones over and restart
-   uvx mpremote cp main.py :main.py
-   uvx mpremote cp html/settings.html :html/settings.html
-   uvx mpremote cp html/install.html :html/install.html
-   uvx mpremote reset
-   ```
+* Connect your Art Matrix to your computer with a USB Type-C cable.
+* Press and hold the BOOT button.
+* Briefly tap the RESET button.
+* A disk named "RP2350" should appear on your computer.
+* Drag and drop the .uf2 onto this disk.
+* Your Art Matrix will update and then reboot!
 
-   [Thonny](https://thonny.org/) works too. Press its Stop button to interrupt the board,
-   open **View > Files**, upload the three files to the same places on the board, then press
-   the board's RESET button.
+The settings page then shows the release under **Firmware**, for example `v1.0.0-custom2`.
+
+### What the Firmware-Only File Changes
+
+Most of this firmware's changes are in three files on the board's own storage, not in the
+firmware itself: `main.py`, `html/settings.html` and `html/install.html`. Pimoroni's
+firmware-only file never touches the storage, so this one carries copies of the three files.
+The first time a new release starts, it puts them in place before the plugins start, which
+takes a moment. It only writes a file that differs, and keeps the first copy of each file it
+replaces in `/.custom-firmware/backup` on the board. It does this once for each release, so
+if you copy your own `main.py` over afterwards, it stays until you flash another release.
+
+### By Hand
+
+You can also copy the three files onto a board running Pimoroni's v1.0.0 firmware, with no
+reflashing. This is how the custom firmware is developed. Get the files from `firmware/` in
+this repository (or the "Source code" zip on a release), connect the board by USB, and copy
+them with [mpremote](https://docs.micropython.org/en/latest/reference/mpremote.html).
+`uvx mpremote` runs it without installing it, if you have [uv](https://docs.astral.sh/uv/).
+`pip install mpremote` works too, then type `mpremote` instead of `uvx mpremote`. From the
+`firmware` folder:
+
+```sh
+# keep the board's own copies first
+mkdir -p backup/html
+uvx mpremote cp :main.py backup/main.py
+uvx mpremote cp :html/settings.html backup/html/settings.html
+uvx mpremote cp :html/install.html backup/html/install.html
+
+# then copy the new ones over and restart
+uvx mpremote cp main.py :main.py
+uvx mpremote cp html/settings.html :html/settings.html
+uvx mpremote cp html/install.html :html/install.html
+uvx mpremote reset
+```
+
+[Thonny](https://thonny.org/) works too. Press its Stop button to interrupt the board, open
+**View > Files**, upload the three files to the same places on the board, then press the
+board's RESET button.
 
 From a clone of this repository, `tools/backup_repos_files.sh` and
 `tools/deploy_repos_files.sh` do the same steps and then check that the board's web page comes
@@ -91,14 +116,34 @@ has more than twenty plugins: games that play themselves, clocks, weather and mo
 
 ## Going Back
 
-Copy your backups back the same way, or Pimoroni's own copies from
-[the v1.0.0 tag](https://github.com/pimoroni/artmatrix/tree/v1.0.0/firmware), then reset. The
-extra repositories setting stays in `/repositories.json` but the stock firmware ignores it, and
-plugins you installed from other repositories keep working.
+The simplest way is Pimoroni's `-with-filesystem` file from their
+[latest release](https://github.com/pimoroni/artmatrix/releases/latest), flashed the same way.
+It puts everything back as it came, but it also replaces your Wi-Fi details, settings and
+plugins.
 
-Flashing Pimoroni's `-with-filesystem` firmware also puts the stock files back, but it resets
-everything else too. Their firmware-only file leaves these three files alone. If Pimoroni
-release a newer firmware, check this fork for a matching release before you update.
+Pimoroni's firmware-only file on its own isn't enough: it changes the firmware but leaves the
+board's storage alone, so this firmware's `main.py` and pages stay and keep working. To go
+back and keep your settings, flash Pimoroni's firmware-only file, then put their three files
+back with mpremote, from a copy of
+[their v1.0.0 `firmware` folder](https://github.com/pimoroni/artmatrix/tree/v1.0.0/firmware)
+(or the copies this firmware kept in `/.custom-firmware/backup`):
+
+```sh
+uvx mpremote cp main.py :main.py
+uvx mpremote cp html/settings.html :html/settings.html
+uvx mpremote cp html/install.html :html/install.html
+uvx mpremote rm -r :.custom-firmware
+uvx mpremote reset
+```
+
+Removing `/.custom-firmware` matters if you come back to this firmware later: it notes which
+release was installed, and the same release wouldn't install its files a second time.
+
+The extra repositories setting stays in `/repositories.json`, but Pimoroni's firmware ignores
+it. Plugins you installed from other repositories keep working.
+
+If Pimoroni release a newer firmware, check this fork for a matching release before you
+update.
 
 ## Making Your Own Repository
 

@@ -8,10 +8,11 @@ A 128×128 LED matrix that cycles through animated patterns, clocks, weather and
 > It also has a `/display` on/off endpoint for home automation, a quicker start, smoother switches
 > between plugins, and plugin lists that download only when a page asks for them.
 >
-> It installs by copying three files over USB, with no reflashing, and your plugins and settings are
-> kept. Download them from the [latest release](https://github.com/vwillcox/artmatrix/releases/latest),
-> then follow [Custom Firmware](docs/custom-firmware.md) for installing, adding a repository, going
-> back, and making a repository of your own.
+> It installs just like Pimoroni's firmware: download a `.uf2` from the
+> [latest release](https://github.com/vwillcox/artmatrix/releases/latest) and drag it onto the board
+> (see [Updating/Reflashing Firmware](#updatingreflashing-firmware) below). The firmware-only file keeps
+> your Wi-Fi details, settings and plugins. [Custom Firmware](docs/custom-firmware.md) covers which file
+> to pick, adding a repository, going back, and making a repository of your own.
 >
 > Pimoroni didn't make this version and doesn't support it: report problems here, not to Pimoroni.
 > The rest of this README is Pimoroni's.
