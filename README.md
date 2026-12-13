@@ -2,6 +2,20 @@
 
 A 128×128 LED matrix that cycles through animated patterns, clocks, weather and more. Pick what it shows from your phone, and install new plugins over WiFi.
 
+> [!NOTE]
+> **This fork has custom firmware that adds extra plugin repositories.** It's Pimoroni's v1.0.0 with
+> up to four more places to install plugins from, set under **Advanced settings > Plugin Repositories**.
+> It also has a `/display` on/off endpoint for home automation, a quicker start, smoother switches
+> between plugins, and plugin lists that download only when a page asks for them.
+>
+> It installs by copying three files over USB, with no reflashing, and your plugins and settings are
+> kept. Download them from the [latest release](https://github.com/vwillcox/artmatrix/releases/latest),
+> then follow [Custom Firmware](docs/custom-firmware.md) for installing, adding a repository, going
+> back, and making a repository of your own.
+>
+> Pimoroni didn't make this version and doesn't support it: report problems here, not to Pimoroni.
+> The rest of this README is Pimoroni's.
+
 - [Specs](#specs)
 - [Help](#help)
   - [Setting Up](#setting-up)
