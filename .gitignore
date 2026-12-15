@@ -57,3 +57,4 @@ firmware/lib/plugins/
 venv
 .vscode
 romfs/custom/
+__pycache__/
