@@ -61,6 +61,8 @@ except (ImportError, SyntaxError):
 # save_config() adds them to the file
 ADDED_SETTINGS = {
     "sound_volume": 60,  # 0-100, for plugins that play sounds through a Tiny FX on the Qw/ST port
+    "sound_muted": False,  # muted from home automation (POST /sound?mute=1): sound_volume is 0 meanwhile
+    "sound_unmuted": 60,  # the level unmuting goes back to
 }
 for _key, _value in ADDED_SETTINGS.items():
     if not hasattr(config, _key):
@@ -795,8 +797,40 @@ def device_sound_volume(request):
         config.sound_volume = max(0, min(int(request.query.get("value", 60)), 100))
     except ValueError:
         return "Give value=0 to 100", 400, "text/plain"
+    config.sound_muted = False  # a level chosen here ends a mute
     write_config()
     return "", 204
+
+
+def sound_status():
+    return json.dumps({"muted": config.sound_muted, "volume": config.sound_volume}), 200, "application/json"
+
+
+@server.route("/sound", methods=["GET", "POST"])
+def device_sound(request):
+    """For home automation. GET says whether plugins' sounds are muted and how loud
+    they are. POST with mute=1 silences them and mute=0 puts back the level they
+    had, or Medium if that was Off. The mute is saved, so a restart stays quiet.
+    Both answer with the state it's left in."""
+    if request.method == "GET":
+        return sound_status()
+
+    mute = request.query.get("mute")
+    if mute not in ("0", "1"):
+        return "Give mute=1 or 0", 400, "text/plain"
+
+    if mute == "1":
+        if not config.sound_muted:
+            config.sound_unmuted = config.sound_volume
+            config.sound_volume = 0
+            config.sound_muted = True
+            write_config()
+    elif config.sound_muted or config.sound_volume == 0:
+        level = config.sound_unmuted if config.sound_muted else 0
+        config.sound_volume = level or ADDED_SETTINGS["sound_volume"]
+        config.sound_muted = False
+        write_config()
+    return sound_status()
 
 
 def set_display(on):
@@ -1506,6 +1540,330 @@ async def watch_connection():
 
         await asyncio.sleep_ms(100)
 
+###
+# CheerLights
+###
+
+# The CheerLights colour for plugins, as fetch.cheerlights. A plugin showing it
+# calls cheerlights.want() every frame and reads hex, name, rgb and serial. The
+# board subscribes over MQTT only while a plugin has wanted it in the last
+# CL_WANT_FOR ms, and only while online with the display on. The broker holds the
+# colour as a retained message, so it comes as soon as the subscription is made,
+# and each change as it happens, with nothing polled.
+CL_HOST = "mqtt.cheerlights.com"
+CL_PORT = 1883
+CL_WANT_FOR = 10 * 60 * 1000
+# a ping every 45 s keeps inside the 60 s keepalive, and one unanswered in 15 s is a dead link
+CL_PING_EVERY = 45 * 1000
+CL_PING_WAIT = 15 * 1000
+# to connect, then be subscribed
+CL_OPEN_WAIT = 10 * 1000
+# seconds before trying again after a failure, doubling, so an outage never becomes a storm
+CL_RETRY_FIRST = 5
+CL_RETRY_MOST = 120
+# a packet longer than this is skipped unread. The colour's are under 20 bytes.
+CL_PACKET_MAX = 128
+CL_PALETTE = {"red": "#ff0000", "green": "#008000", "blue": "#0000ff", "cyan": "#00ffff",
+              "white": "#ffffff", "oldlace": "#fdf5e6", "purple": "#800080", "magenta": "#ff00ff",
+              "yellow": "#ffff00", "orange": "#ffa500", "pink": "#ffc0cb"}
+CL_NAMES = {value: key for key, value in CL_PALETTE.items()}
+
+
+def cl_hex(payload):
+    """A payload's '#rrggbb' in lowercase, or None if it isn't one."""
+    try:
+        text = payload.decode().strip().lower()
+    except ValueError:
+        return None
+    return text if len(text) == 7 and text[0] == "#" and not text[1:].strip("0123456789abcdef") else None
+
+
+def cl_name(payload):
+    """A payload's palette name, or None if it isn't one. warmwhite was oldlace's first name."""
+    try:
+        text = payload.decode().strip().lower().replace(" ", "").replace("-", "")
+    except ValueError:
+        return None
+    text = "oldlace" if text == "warmwhite" else text
+    return text if text in CL_PALETTE else None
+
+
+def cl_packet(first, body):
+    """An MQTT packet: type and flags, the body's length as a varint, the body."""
+    head = bytearray((first,))
+    size = len(body)
+    while size > 127:
+        head.append((size & 127) | 128)
+        size >>= 7
+    head.append(size)
+    return bytes(head) + body
+
+
+def cl_string(text):
+    return bytes((len(text) >> 8, len(text) & 255)) + text
+
+
+def cl_hello(client):
+    """CONNECT (MQTT 3.1.1, clean session, 60 s keepalive) then SUBSCRIBE to hex and
+    color at QoS 0, for one write: a client needn't wait for the CONNACK."""
+    connect = cl_packet(0x10, cl_string(b"MQTT") + b"\x04\x02\x00\x3c" + cl_string(client))
+    return connect + cl_packet(0x82, b"\x00\x01" + cl_string(b"hex") + b"\x00" + cl_string(b"color") + b"\x00")
+
+
+class CLParser:
+    """Splits a byte stream into MQTT packets, in whatever pieces it arrives, and
+    calls handle(type, flags, body) for each. Bytes are read straight into the
+    buffer, space() then took(), and a packet too long for it is skipped."""
+
+    def __init__(self, handle, size=CL_PACKET_MAX):
+        self.handle = handle
+        self.buf = bytearray(size)
+        self.view = memoryview(self.buf)
+        self.reset()
+
+    def reset(self):
+        self.held = 0  # bytes in buf
+        self.skip = 0  # bytes of a skipped packet still to come
+
+    def space(self):
+        # never empty: a packet that fits is passed on as soon as it's whole
+        return self.view[self.held:] if self.held else self.view
+
+    def length(self, at, held):
+        """The remaining-length varint at buf[at:held] as (length, where the body
+        starts), or None if it isn't all there yet."""
+        size = shift = 0
+        while at < held:
+            byte = self.buf[at]
+            size |= (byte & 127) << shift
+            at += 1
+            if byte < 128:
+                return size, at
+            shift += 7
+            if shift > 21:
+                raise ValueError("bad packet length")
+        return None
+
+    def took(self, count):
+        """count more bytes have been read into space()."""
+        buf = self.buf
+        held = self.held + count
+        start = 0
+        while start < held:
+            if self.skip:
+                drop = min(self.skip, held - start)
+                self.skip -= drop
+                start += drop
+                continue
+            found = self.length(start + 1, held)
+            if found is None:
+                break
+            size, body = found
+            if body - start + size > len(buf):
+                self.skip = size
+                start = body
+                continue
+            if body + size > held:
+                break
+            self.handle(buf[start] >> 4, buf[start] & 15, self.view[body:body + size])
+            start = body + size
+
+        # an unfinished packet moves to the front
+        held -= start
+        for i in range(held):
+            buf[i] = buf[start + i]
+        self.held = held
+
+
+class CheerLights:
+    """fetch.cheerlights. Plugins call want() and read live, hex, name, rgb,
+    serial and at. cheerlights_service() calls step()."""
+
+    def __init__(self):
+        self.live = False
+        self.hex = self.name = self.rgb = None
+        self.serial = self.at = 0
+        self.sock = None
+        self.parser = CLParser(self._packet)
+        self.client = ("artmatrix-%02x%02x%02x" % tuple(os.urandom(3))).encode()
+        self._want = None  # ticks of the last want(), None once it has run out
+        self._retry = CL_RETRY_FIRST
+        self._retry_at = None
+        self._out = b""
+        self._sent = 0
+        self._now = 0
+
+    def want(self):
+        self._want = time.ticks_ms()
+
+    def wanted(self):
+        return self._want is not None
+
+    def step(self, now, allowed):
+        """One short go at the link, with no waiting: open it, read, keep it alive,
+        send. now is time.ticks_ms()."""
+        self._now = now
+
+        # cleared, as a ticks value days old can read as recent once they wrap
+        if self._want is not None and time.ticks_diff(now, self._want) >= CL_WANT_FOR:
+            self._want = None
+
+        if not allowed or self._want is None:
+            if self.sock is not None:
+                self._close(b"\xe0\x00")  # DISCONNECT
+                logging.info("cheerlights: disconnected,", "not wanted" if allowed else "offline or display off")
+            return
+
+        try:
+            if self.sock is None:
+                # waiting while 0 < time left <= the longest wait, so one from days ago has passed
+                if self._retry_at is not None and 0 < time.ticks_diff(self._retry_at, now) <= CL_RETRY_MOST * 1000:
+                    return
+                self._open(now)
+            self._pump(now)
+        except Exception as e:  # noqa: BLE001
+            # anything at all, from the network or the broker, closes and backs off
+            self._close()
+            # A failed lookup, a negative lwIP code, held the display for seconds, and
+            # another would too, so the next waits longest.
+            if isinstance(e, OSError) and isinstance(e.errno, int) and e.errno < 0:
+                self._retry = CL_RETRY_MOST
+            self._retry_at = time.ticks_add(now, self._retry * 1000)
+            logging.warn("cheerlights:", e, "- next try in", self._retry, "s")
+            self._retry = min(self._retry * 2, CL_RETRY_MOST)
+
+    def _open(self, now):
+        # The lookup blocks, but fetch.resolve() keeps the address for 30 minutes
+        # and through reboots, so it's rare. The connect itself doesn't wait.
+        family, kind, proto, _, address = fetch.resolve(CL_HOST, CL_PORT)
+        sock = socket.socket(family, kind, proto)
+        sock.setblocking(False)
+        try:
+            sock.connect(address)
+        except OSError as e:
+            if e.errno != errno.EINPROGRESS:
+                sock.close()
+                raise
+        self.sock = sock
+        self.parser.reset()
+        self._out = cl_hello(self.client)
+        self._sent = 0
+        self._opened = now
+        self._ping_at = time.ticks_add(now, CL_PING_EVERY)
+        self._pong_by = None
+
+    def _pump(self, now):
+        sock = self.sock
+
+        # a few reads of whatever has arrived. None is nothing yet, 0 a closed link.
+        for _ in range(4):
+            count = sock.readinto(self.parser.space())
+            if count is None:
+                break
+            if not count:
+                raise OSError("closed by the broker")
+            self.parser.took(count)
+
+        if not self.live:
+            if time.ticks_diff(now, self._opened) > CL_OPEN_WAIT:
+                raise OSError("no answer from " + CL_HOST)
+        elif self._pong_by is not None:
+            if time.ticks_diff(now, self._pong_by) > 0:
+                raise OSError("no answer to a ping")
+        elif time.ticks_diff(now, self._ping_at) >= 0:
+            self._out = self._out[self._sent:] + b"\xc0\x00"  # PINGREQ
+            self._sent = 0
+            self._pong_by = time.ticks_add(now, CL_PING_WAIT)
+            self._ping_at = time.ticks_add(now, CL_PING_EVERY)
+
+        # None while still connecting, or with the send buffer full
+        if self._sent < len(self._out):
+            self._sent += sock.write(memoryview(self._out)[self._sent:]) or 0
+
+    def _packet(self, kind, flags, body):
+        if kind == 3:  # PUBLISH, retained or not
+            end = 2 + ((body[0] << 8) | body[1])
+            topic = bytes(body[2:end])
+            payload = bytes(body[end + (2 if flags & 6 else 0):])
+            if topic == b"hex":
+                code = cl_hex(payload)
+                if code:
+                    self._colour(code, CL_NAMES.get(code, self.name))
+            elif topic == b"color":
+                name = cl_name(payload)
+                if name:
+                    # The two topics come one after the other. The palette fills in
+                    # the other half, so a change is one change, unless the hex is one
+                    # the palette doesn't have.
+                    code = self.hex
+                    if code is None or CL_NAMES.get(code, name) != name:
+                        code = CL_PALETTE[name]
+                    self._colour(code, name)
+        elif kind == 2:  # CONNACK
+            if body[1]:
+                raise OSError("connection refused, code %d" % body[1])
+        elif kind == 9:  # SUBACK
+            if b"\x80" in bytes(body[2:]):
+                raise OSError("subscription refused")
+            self.live = True
+            self._retry = CL_RETRY_FIRST
+            logging.info("cheerlights: subscribed at", CL_HOST)
+        elif kind == 13:  # PINGRESP
+            self._pong_by = None
+
+    def _colour(self, code, name):
+        self.at = self._now
+        if code != self.hex or name != self.name:
+            self.hex, self.name = code, name
+            self.rgb = (int(code[1:3], 16), int(code[3:5], 16), int(code[5:7], 16))
+            self.serial += 1
+            logging.info("cheerlights:", name, code)
+
+    def _close(self, goodbye=None):
+        if self.sock is not None:
+            try:
+                if goodbye and self.live:
+                    self.sock.write(goodbye)
+            except OSError:
+                pass
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.live = False
+        self._out = b""
+        self._sent = 0
+
+
+# On fetch, the module every plugin already uses: getattr(builtins, ...) can't see
+# an attribute set on builtins in this MicroPython, only a bare name can.
+cheerlights = fetch.cheerlights = CheerLights()
+
+
+async def cheerlights_service():
+    while True:
+        cheerlights.step(time.ticks_ms(), display_on and connection == ONLINE)
+        await asyncio.sleep_ms(100 if cheerlights.sock else 500)
+
+
+@server.route("/cheerlights.json", methods=["GET"])
+def device_cheerlights(_request):
+    """The CheerLights service's state, for checking it: whether a plugin wants
+    it, whether it is connected and subscribed, and the colour it has."""
+    c = cheerlights
+    now = time.ticks_ms()
+    return json.dumps({
+        "wanted": c.wanted(),
+        "connected": c.sock is not None,
+        "live": c.live,
+        "hex": c.hex,
+        "name": c.name,
+        "serial": c.serial,
+        "age_ms": time.ticks_diff(now, c.at) if c.serial else None,
+        "allowed": display_on and connection == ONLINE,
+    }), 200, "application/json"
+
 
 async def install_plugin(plugin, repo=None):
 
@@ -2020,5 +2378,6 @@ loop.create_task(draw())
 if not setup_mode:
     load_repositories()
     loop.create_task(watch_connection())
+    loop.create_task(cheerlights_service())
 loop.create_task(flush_config())
 server.run(host="0.0.0.0", port=80)

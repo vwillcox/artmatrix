@@ -9,6 +9,7 @@ support it: report problems on this fork, not to Pimoroni.
 - [Adding a Repository](#adding-a-repository)
 - [Going Back](#going-back)
 - [Making Your Own Repository](#making-your-own-repository)
+- [CheerLights for Plugins](#cheerlights-for-plugins)
 - [How the Lists Are Fetched](#how-the-lists-are-fetched)
 - [HTTP Endpoints](#http-endpoints)
 
@@ -19,8 +20,8 @@ support it: report problems on this fork, not to Pimoroni.
   "Discover more plugins" next to Pimoroni's, marked with the repository they come from. They
   install and update the same way. If a repository can't be reached, only its plugins drop out
   of the list.
-- **Display on and off for home automation.** `/display` switches the panel and sets its
-  brightness (see [HTTP Endpoints](#http-endpoints)).
+- **Display on and off, and mute, for home automation.** `/display` switches the panel and
+  sets its brightness, and `/sound` mutes plugins' sounds (see [HTTP Endpoints](#http-endpoints)).
 - **Quicker start.** Wi-Fi starts joining before the splash screen. The clock is set from NTP
   before the plugins start, with quick retries just after joining, and resynced now and then
   for the clock's drift. A missing or damaged settings file starts again from the defaults.
@@ -209,6 +210,22 @@ with `plugins/<folder>/`, and the source is relative to the plugin's folder:
 
 See [Plugins](plugins.md) for writing the plugins themselves.
 
+## CheerLights for Plugins
+
+On this firmware only, `fetch.cheerlights` follows the [CheerLights](https://cheerlights.com)
+colour over MQTT, so a plugin sees a change within a second or two without fetching anything
+itself. Pimoroni's firmware doesn't have it, so look for it with
+`getattr(fetch, "cheerlights", None)` after `import fetch`. (It isn't on `builtins`:
+`getattr(builtins, ...)` can't see an attribute set there in this MicroPython.) Call `cheerlights.want()` on every frame that shows
+the colour: the board stays subscribed only while a plugin has called it in the last 10
+minutes, and only while it's online with the display on. Then read `hex` (`"#rrggbb"`,
+lowercase), `name` (one of the 11 palette names, with warm white as `oldlace`) and `rgb`
+(`(r, g, b)`), each `None` until the first colour arrives; `serial`, which goes up by one each
+time the colour changes (0 before the first), so a plugin can redraw only then; `at`, the
+`time.ticks_ms()` of the last colour message (0 before the first); and `live`, `True` while
+subscribed with the link answering. The last colour is kept through a lost connection.
+`GET /cheerlights.json` shows the service's state, for checking it.
+
 ## How the Lists Are Fetched
 
 When the settings or install page opens and the lists are more than 5 minutes old, the board
@@ -229,10 +246,14 @@ As well as the stock firmware's endpoints:
 | `GET /display` | `{"on": true, "brightness": 100}` |
 | `POST /display?on=1` | Switches the panel on (`on=0` for off). |
 | `POST /display?brightness=40` | Sets the brightness, 1 to 100, and switches the panel on unless `on=0` comes with it. |
+| `GET /sound` | `{"muted": false, "volume": 60}`: plugins' sounds through a Tiny FX on the Qw/ST port. |
+| `POST /sound?mute=1` | Mutes them: the volume goes to 0 and the level it had is kept. `mute=0` puts that level back (Medium if it was Off). The mute is saved, so a restart stays quiet; choosing a level on the settings page ends it. Answers like `GET /sound`. |
+| `GET /cheerlights.json` | The CheerLights service's state: whether a plugin wants it, whether it's connected and subscribed, and its colour. |
 
 For example:
 
 ```sh
 curl -X POST 'http://<name>.local/display?on=0'
+curl -X POST 'http://<name>.local/sound?mute=1'
 curl -X POST -d 'value=https://github.com/vwillcox/artmatrix-my-plugins' http://<name>.local/repositories
 ```

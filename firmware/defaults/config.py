@@ -34,6 +34,8 @@ ambient_leds = True
 
 # how loud plugins play sounds through a Tiny FX on the Qw/ST port, 0 to 100
 sound_volume = 60
+sound_muted = False
+sound_unmuted = 60
 
 # the zone plugins show local time in, a key from timezones.ZONES
 time_zone = "uk"
