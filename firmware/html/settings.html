@@ -21,6 +21,14 @@
         <button type="button" value="60">Medium</button>
         <button type="button" value="100">Full</button>
     </div>
+    <h3>Sound volume:</h3>
+    <div class="presets" id="sound_volume" data-value="{{config.sound_volume}}">
+        <button type="button" value="0">Off</button>
+        <button type="button" value="30">Quiet</button>
+        <button type="button" value="60">Medium</button>
+        <button type="button" value="100">Loud</button>
+    </div>
+    <small>For plugins that play sounds through a Tiny FX W on the Qw/ST port.</small>
 </section>
 <hr>
 <section id="ordering">
@@ -131,24 +139,29 @@
 
 <script>
   (() => {
-    const presets = document.getElementById("brightness");
-    const choices = Array.from(presets.querySelectorAll("button"));
-    const choose  = (button) => {
-      for (const choice of choices) choice.setAttribute("aria-pressed", choice === button);
+    // a row of preset buttons that posts its value to the endpoint when one is pressed
+    const presetRow = (id, endpoint) => {
+      const presets = document.getElementById(id);
+      const choices = Array.from(presets.querySelectorAll("button"));
+      const choose  = (button) => {
+        for (const choice of choices) choice.setAttribute("aria-pressed", choice === button);
+      };
+
+      // a value saved by the old slider lights whichever preset is nearest
+      const saved = Number(presets.dataset.value);
+      choose(choices.reduce((best, choice) =>
+        Math.abs(choice.value - saved) < Math.abs(best.value - saved) ? choice : best));
+
+      for (const choice of choices) {
+        choice.addEventListener("click", () => {
+          choose(choice);
+          fetch(`${endpoint}?value=${choice.value}`, { method: "POST" })
+            .catch(() => {});
+        });
+      }
     };
-
-    // a value saved by the old slider lights whichever preset is nearest
-    const saved = Number(presets.dataset.value);
-    choose(choices.reduce((best, choice) =>
-      Math.abs(choice.value - saved) < Math.abs(best.value - saved) ? choice : best));
-
-    for (const choice of choices) {
-      choice.addEventListener("click", () => {
-        choose(choice);
-        fetch(`/brightness?value=${choice.value}`, { method: "POST" })
-          .catch(() => {});
-      });
-    }
+    presetRow("brightness", "/brightness");
+    presetRow("sound_volume", "/sound_volume");
 
     const timing  = document.getElementById("plugin-reorder");
     const delay   = document.getElementById("delay_value");

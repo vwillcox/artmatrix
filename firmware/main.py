@@ -57,6 +57,15 @@ except (ImportError, SyntaxError):
         outfile.write(infile.read())
     import config
 
+# Settings newer than a board's config.py: their defaults until it's next saved, when
+# save_config() adds them to the file
+ADDED_SETTINGS = {
+    "sound_volume": 60,  # 0-100, for plugins that play sounds through a Tiny FX on the Qw/ST port
+}
+for _key, _value in ADDED_SETTINGS.items():
+    if not hasattr(config, _key):
+        setattr(config, _key, _value)
+
 # Before set up, or with A and C held: the setup network runs from the end of boot
 # until a reset, and the setup screen shows while a phone is on it
 setup_mode = force_provisioning or not getattr(config, "provisioned", False)
@@ -458,14 +467,23 @@ def save_config():
     with open("config.py", "r") as infile:
         lines = infile.read().split("\n")
 
+    seen = set()
     for i in range(len(lines)):
         line = lines[i]
         parts = line.split("=", 1)
         if len(parts) == 2:
             key = parts[0].strip()
             if hasattr(config, key):
+                seen.add(key)
                 value = getattr(config, key)
                 lines[i] = f"{key} = {repr(value)}"
+
+    # a setting newer than the file goes on its end
+    end = len(lines) - 1 if lines and lines[-1] == "" else len(lines)
+    for key in ADDED_SETTINGS:
+        if key not in seen:
+            lines.insert(end, f"{key} = {repr(getattr(config, key))}")
+            end += 1
 
     with open("config.py", "w") as outfile:
         outfile.write("\n".join(lines))
@@ -766,6 +784,18 @@ def device_brightness(request):
     set_display(display_on or config.brightness > 0)
 
     # the settings page sets this in the background, it has nothing to show
+    return "", 204
+
+
+@server.route("/sound_volume", methods=["POST"])
+def device_sound_volume(request):
+    """How loud plugins play sounds through a Tiny FX on the Qw/ST port, 0 to 100.
+    They read config.sound_volume as they run, so a new level is heard at once."""
+    try:
+        config.sound_volume = max(0, min(int(request.query.get("value", 60)), 100))
+    except ValueError:
+        return "Give value=0 to 100", 400, "text/plain"
+    write_config()
     return "", 204
 
 
